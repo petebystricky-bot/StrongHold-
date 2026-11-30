@@ -30,8 +30,8 @@ const COLOR_WATER = new THREE.Color("#1a6a9a");
 
 const MAX_SLOPE = 0.0005;
 const LINE_HALF_WIDTH = 28;
-const BED_BELOW_LOWEST = 2; // mierne pod najnižšou vrstevnicou pri koryte
-const BLEND_CELLS = 3;
+const BED_BELOW_SHORE = 1.5; // hĺbka pod kótou brehovej vrstevnice
+const BLEND_CELLS = 2;
 
 function colorByElevation(elev, minZ, maxZ) {
   const t = maxZ === minZ ? 0.5 : (elev - minZ) / (maxZ - minZ);
@@ -112,7 +112,6 @@ function colorCoreLine(z, minZ, maxZ) {
 
 function buildLineLayer(features, project, zMin, zMax, colorFn, opacity) {
   const group = new THREE.Group();
-  let count = 0;
 
   for (const f of features) {
     const elev = Number(f.properties?.elevation);
@@ -148,10 +147,9 @@ function buildLineLayer(features, project, zMin, zMax, colorFn, opacity) {
         opacity
       });
       group.add(new THREE.Line(geometry, material));
-      count++;
     }
   }
-  return { group, count };
+  return { group };
 }
 
 function pointInRing(lon, lat, ring) {
@@ -374,15 +372,15 @@ function buildWaterProfile(stations, baseHeights, cols, rows, boundsXY) {
   return { heightAtS, profile };
 }
 
-/** Vrstevnica len na pevnine – do rieky nezasahuje */
-function burnSegment(heights, fixed, water, cols, rows, minX, maxX, minY, maxY, x0, y0, x1, y1, elev) {
+/** Vypáliť vrstevnicu – všade, aj ponad budúcu rieku (breh) */
+function burnSegment(heights, fixed, cols, rows, minX, maxX, minY, maxY, x0, y0, x1, y1, elev) {
   const dx = x1 - x0;
   const dy = y1 - y0;
   const dist = Math.hypot(dx, dy);
   const step = Math.max(
     (maxX - minX) / Math.max(cols - 1, 1),
     (maxY - minY) / Math.max(rows - 1, 1)
-  ) * 0.5;
+  ) * 0.45;
   const n = Math.max(1, Math.ceil(dist / Math.max(step, 1e-3)));
 
   for (let k = 0; k <= n; k++) {
@@ -396,66 +394,14 @@ function burnSegment(heights, fixed, water, cols, rows, minX, maxX, minY, maxY, 
     const j = Math.round(v * (rows - 1));
     const idx = j * cols + i;
 
-    if (water[idx]) continue; // geo rieka má prednosť
-
     if (!fixed[idx]) {
       heights[idx] = elev;
       fixed[idx] = 1;
     } else {
-      heights[idx] = (heights[idx] + elev) * 0.5;
+      // pri konflikte nechaj nižšiu kótu (breh = nižšia vrstevnica)
+      heights[idx] = Math.min(heights[idx], elev);
     }
   }
-}
-
-/**
- * Pre každú vodnú bunku: najnižšia fixed kóta v okolí (najnižšia vrstevnica pri koryte)
- */
-function lowestContourNearWater(heights, fixed, water, cols, rows, radius = 8) {
-  const low = new Float32Array(cols * rows);
-  low.fill(NaN);
-
-  for (let j = 0; j < rows; j++) {
-    for (let i = 0; i < cols; i++) {
-      if (!water[j * cols + i]) continue;
-      let minH = Infinity;
-      for (let dj = -radius; dj <= radius; dj++) {
-        for (let di = -radius; di <= radius; di++) {
-          const ii = i + di;
-          const jj = j + dj;
-          if (ii < 0 || jj < 0 || ii >= cols || jj >= rows) continue;
-          const idx = jj * cols + ii;
-          if (!fixed[idx] || water[idx]) continue;
-          if (heights[idx] < minH) minH = heights[idx];
-        }
-      }
-      if (minH < Infinity) low[j * cols + i] = minH;
-    }
-  }
-
-  // dopln prázdne z najbližšej vyplnenej vodnej
-  for (let j = 0; j < rows; j++) {
-    for (let i = 0; i < cols; i++) {
-      const idx = j * cols + i;
-      if (!water[idx] || !Number.isNaN(low[idx])) continue;
-      let best = Infinity;
-      let bestH = NaN;
-      for (let dj = -radius * 2; dj <= radius * 2; dj++) {
-        for (let di = -radius * 2; di <= radius * 2; di++) {
-          const ii = i + di, jj = j + dj;
-          if (ii < 0 || jj < 0 || ii >= cols || jj >= rows) continue;
-          const h = low[jj * cols + ii];
-          if (Number.isNaN(h)) continue;
-          const d = di * di + dj * dj;
-          if (d < best) {
-            best = d;
-            bestH = h;
-          }
-        }
-      }
-      if (!Number.isNaN(bestH)) low[idx] = bestH;
-    }
-  }
-  return low;
 }
 
 function buildHeightmapWithRiver(
@@ -474,17 +420,7 @@ function buildHeightmapWithRiver(
   const fixed = new Uint8Array(cols * rows);
   const water = new Uint8Array(cols * rows);
 
-  // 1) geo rieka = maska (nemení sa kontúrami)
-  for (let j = 0; j < rows; j++) {
-    for (let i = 0; i < cols; i++) {
-      const x = minX + (i / Math.max(cols - 1, 1)) * (maxX - minX);
-      const y = minY + (j / Math.max(rows - 1, 1)) * (maxY - minY);
-      const [lon, lat] = unproject(x, y);
-      if (waterIndex.isWater(lon, lat, x, y)) water[j * cols + i] = 1;
-    }
-  }
-
-  // 2) vrstevnice len na pevnine
+  // 1) najprv VŠETKY vrstevnice (vrátane miest, kde neskôr bude voda)
   for (const f of coreFeatures) {
     const elev = Number(f.properties?.elevation);
     if (Number.isNaN(elev)) continue;
@@ -501,23 +437,35 @@ function buildHeightmapWithRiver(
       for (let i = 0; i < ring.length - 1; i++) {
         const [x0, y0] = project(ring[i][0], ring[i][1]);
         const [x1, y1] = project(ring[i + 1][0], ring[i + 1][1]);
-        burnSegment(heights, fixed, water, cols, rows, minX, maxX, minY, maxY, x0, y0, x1, y1, elev);
+        burnSegment(heights, fixed, cols, rows, minX, maxX, minY, maxY, x0, y0, x1, y1, elev);
       }
     }
   }
 
+  // 2) geo rieka, ALE bunka s vrstevnicou = BREH (nie voda)
+  for (let j = 0; j < rows; j++) {
+    for (let i = 0; i < cols; i++) {
+      const idx = j * cols + i;
+      if (fixed[idx]) continue; // vrstevnica = hranica pevnina/voda
+      const x = minX + (i / Math.max(cols - 1, 1)) * (maxX - minX);
+      const y = minY + (j / Math.max(rows - 1, 1)) * (maxY - minY);
+      const [lon, lat] = unproject(x, y);
+      if (waterIndex.isWater(lon, lat, x, y)) water[idx] = 1;
+    }
+  }
+
+  // 3) pevnina medzi vrstevnicami (IDW z fixed)
   const fixedSamples = [];
   for (let j = 0; j < rows; j++) {
     for (let i = 0; i < cols; i++) {
       const idx = j * cols + i;
-      if (!fixed[idx] || water[idx]) continue;
+      if (!fixed[idx]) continue;
       const x = minX + (i / Math.max(cols - 1, 1)) * (maxX - minX);
       const y = minY + (j / Math.max(rows - 1, 1)) * (maxY - minY);
       fixedSamples.push({ x, y, z: heights[idx] });
     }
   }
 
-  // 3) pevnina medzi vrstevnicami
   const cellSize = Math.max(maxX - minX, maxY - minY) / 32;
   const grid = new Map();
   const gkey = (cx, cy) => cx + "," + cy;
@@ -570,47 +518,50 @@ function buildHeightmapWithRiver(
     }
   }
 
-  // 4) rieka: najnižšia vrstevnica v okolí + jemný spád pozdĺž geo osi
-  const lowestNear = lowestContourNearWater(heights, fixed, water, cols, rows, 10);
-
-  // podklad pre profil = najnižšie koty (nie svah pevniny)
-  const baseForProfile = new Float32Array(cols * rows);
-  for (let n = 0; n < baseForProfile.length; n++) {
-    if (water[n] && !Number.isNaN(lowestNear[n])) baseForProfile[n] = lowestNear[n];
-    else baseForProfile[n] = heights[n];
-  }
-
-  const stations = waterIndex.buildStationPolyline();
-  const waterProfile = buildWaterProfile(stations, baseForProfile, cols, rows, boundsXY);
-
-  // globálne minimum fixed kôt ako fallback
-  let globalMinFixed = Infinity;
-  for (let n = 0; n < fixed.length; n++) {
-    if (fixed[n] && heights[n] < globalMinFixed) globalMinFixed = heights[n];
-  }
-  if (globalMinFixed === Infinity) globalMinFixed = 0;
-
+  // 4) výška vody: z najnižšej fixed kóty na brehu (vrstevnica) + spád
+  const shoreBase = new Float32Array(cols * rows);
   for (let j = 0; j < rows; j++) {
     for (let i = 0; i < cols; i++) {
-      if (!water[j * cols + i]) continue;
-      const x = minX + (i / Math.max(cols - 1, 1)) * (maxX - minX);
-      const y = minY + (j / Math.max(rows - 1, 1)) * (maxY - minY);
-
-      let surface;
-      if (waterProfile) {
-        const n = waterIndex.nearestOnMain(x, y);
-        surface = waterProfile.heightAtS(n ? n.s : 0);
-      } else if (!Number.isNaN(lowestNear[j * cols + i])) {
-        surface = lowestNear[j * cols + i];
-      } else {
-        surface = globalMinFixed;
+      const idx = j * cols + i;
+      if (!water[idx]) {
+        shoreBase[idx] = heights[idx];
+        continue;
       }
-
-      heights[j * cols + i] = surface - BED_BELOW_LOWEST;
+      // najbližšia fixed (brehová) kóta
+      let minH = Infinity;
+      for (let dj = -12; dj <= 12; dj++) {
+        for (let di = -12; di <= 12; di++) {
+          const ii = i + di, jj = j + dj;
+          if (ii < 0 || jj < 0 || ii >= cols || jj >= rows) continue;
+          const fi = jj * cols + ii;
+          if (!fixed[fi]) continue;
+          if (heights[fi] < minH) minH = heights[fi];
+        }
+      }
+      shoreBase[idx] = minH < Infinity ? minH : heights[idx];
     }
   }
 
-  // 5) jemný prechod pevnina → voda (nie fixed)
+  const stations = waterIndex.buildStationPolyline();
+  const waterProfile = buildWaterProfile(stations, shoreBase, cols, rows, boundsXY);
+
+  for (let j = 0; j < rows; j++) {
+    for (let i = 0; i < cols; i++) {
+      const idx = j * cols + i;
+      if (!water[idx]) continue;
+      const x = minX + (i / Math.max(cols - 1, 1)) * (maxX - minX);
+      const y = minY + (j / Math.max(rows - 1, 1)) * (maxY - minY);
+
+      let surface = shoreBase[idx];
+      if (waterProfile) {
+        const n = waterIndex.nearestOnMain(x, y);
+        surface = waterProfile.heightAtS(n ? n.s : 0);
+      }
+      heights[idx] = surface - BED_BELOW_SHORE;
+    }
+  }
+
+  // 5) jemný prechod pevnina → voda (fixed = breh ostáva)
   const blended = new Float32Array(heights);
   for (let j = 0; j < rows; j++) {
     for (let i = 0; i < cols; i++) {
@@ -838,9 +789,9 @@ async function init() {
 
     scene.add(buildLineLayer(outerFeatures, project, zMin, zMax, colorOuter, 0.10).group);
     scene.add(buildLineLayer(midFeatures, project, zMin, zMax, colorMid, 0.18).group);
-    scene.add(buildLineLayer(coreFeatures, project, zMin, zMax, colorCoreLine, 0.35).group);
+    scene.add(buildLineLayer(coreFeatures, project, zMin, zMax, colorCoreLine, 0.4).group);
 
-    info.textContent = "Heightmapa + rieka z najnizsich kot...";
+    info.textContent = "Heightmapa: vrstevnica = breh...";
 
     const [x0, y0] = project(coreBounds.minLon, coreBounds.minLat);
     const [x1, y1] = project(coreBounds.maxLon, coreBounds.maxLat);
