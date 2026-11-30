@@ -374,8 +374,8 @@ function buildWaterProfile(stations, idwHeights, cols, rows, boundsXY) {
   return { heightAtS, profile };
 }
 
-/** Zapíš segment do mriežky – bunky na čiare majú pevnú výšku elev */
-function burnSegment(heights, fixed, cols, rows, minX, maxX, minY, maxY, x0, y0, x1, y1, elev) {
+/** Segment vrstevnice → pevná kóta; pri vode sa bunka stane brehom */
+function burnSegment(heights, fixed, water, cols, rows, minX, maxX, minY, maxY, x0, y0, x1, y1, elev) {
   const dx = x1 - x0;
   const dy = y1 - y0;
   const dist = Math.hypot(dx, dy);
@@ -395,7 +395,9 @@ function burnSegment(heights, fixed, cols, rows, minX, maxX, minY, maxY, x0, y0,
     const i = Math.round(u * (cols - 1));
     const j = Math.round(v * (rows - 1));
     const idx = j * cols + i;
-    // pri konflikte (viac čiar v jednej bunke) nechaj priemer
+
+    water[idx] = 0; // vrstevnica = pevnina
+
     if (!fixed[idx]) {
       heights[idx] = elev;
       fixed[idx] = 1;
@@ -405,12 +407,6 @@ function burnSegment(heights, fixed, cols, rows, minX, maxX, minY, maxY, x0, y0,
   }
 }
 
-/**
- * Heightmapa viazaná na vrstevnice:
- * 1) bunky na vrstevnici = presná kóta
- * 2) ostatné = IDW len z pevných (kontúrových) buniek
- * 3) voda = geo rieka
- */
 function buildHeightmapWithRiver(
   coreFeatures,
   project,
@@ -427,7 +423,7 @@ function buildHeightmapWithRiver(
   const fixed = new Uint8Array(cols * rows);
   const water = new Uint8Array(cols * rows);
 
-  // --- 1) maska vody ---
+  // 1) maska vody
   for (let j = 0; j < rows; j++) {
     for (let i = 0; i < cols; i++) {
       const x = minX + (i / Math.max(cols - 1, 1)) * (maxX - minX);
@@ -437,7 +433,7 @@ function buildHeightmapWithRiver(
     }
   }
 
-  // --- 2) vpečať vrstevnice (mimo vody) ---
+  // 2) vrstevnice (majú prednosť pred vodou)
   for (const f of coreFeatures) {
     const elev = Number(f.properties?.elevation);
     if (Number.isNaN(elev)) continue;
@@ -454,12 +450,12 @@ function buildHeightmapWithRiver(
       for (let i = 0; i < ring.length - 1; i++) {
         const [x0, y0] = project(ring[i][0], ring[i][1]);
         const [x1, y1] = project(ring[i + 1][0], ring[i + 1][1]);
-        burnSegment(heights, fixed, cols, rows, minX, maxX, minY, maxY, x0, y0, x1, y1, elev);
+        burnSegment(heights, fixed, water, cols, rows, minX, maxX, minY, maxY, x0, y0, x1, y1, elev);
       }
     }
   }
 
-  // pevné vzorky (len pevnina)
+  // pevné vzorky z pevniny
   const fixedSamples = [];
   for (let j = 0; j < rows; j++) {
     for (let i = 0; i < cols; i++) {
@@ -471,7 +467,7 @@ function buildHeightmapWithRiver(
     }
   }
 
-  // --- 3) prázdne pevninské bunky = IDW z pevných kontúr ---
+  // 3) prázdna pevnina = IDW z fixed
   const cellSize = Math.max(maxX - minX, maxY - minY) / 32;
   const grid = new Map();
   const gkey = (cx, cy) => cx + "," + cy;
@@ -499,8 +495,7 @@ function buildHeightmapWithRiver(
   for (let j = 0; j < rows; j++) {
     for (let i = 0; i < cols; i++) {
       const idx = j * cols + i;
-      if (water[idx]) continue;
-      if (fixed[idx]) continue; // už má presnú kótu z vrstevnice
+      if (water[idx] || fixed[idx]) continue;
 
       const x = minX + (i / Math.max(cols - 1, 1)) * (maxX - minX);
       const y = minY + (j / Math.max(rows - 1, 1)) * (maxY - minY);
@@ -525,7 +520,6 @@ function buildHeightmapWithRiver(
     }
   }
 
-  // landHeights pre profil vody
   const landHeights = new Float32Array(heights);
   for (let j = 0; j < rows; j++) {
     for (let i = 0; i < cols; i++) {
@@ -547,7 +541,7 @@ function buildHeightmapWithRiver(
     }
   }
 
-  // --- 4) voda z geo rieky ---
+  // 4) voda z geo rieky
   const stations = waterIndex.buildStationPolyline();
   const waterProfile = buildWaterProfile(stations, landHeights, cols, rows, boundsXY);
   let flatLevel = 0;
@@ -574,11 +568,13 @@ function buildHeightmapWithRiver(
     }
   }
 
-  // --- 5) jemný prechod pevnina → voda ---
+  // 5) jemný prechod – nie na fixed (vrstevnice)
   const blended = new Float32Array(heights);
   for (let j = 0; j < rows; j++) {
     for (let i = 0; i < cols; i++) {
-      if (water[j * cols + i]) continue;
+      const idx = j * cols + i;
+      if (water[idx] || fixed[idx]) continue;
+
       let nearWater = false, waterH = 0, waterN = 0, minDist = BLEND_CELLS + 1;
       for (let dj = -BLEND_CELLS; dj <= BLEND_CELLS; dj++) {
         for (let di = -BLEND_CELLS; di <= BLEND_CELLS; di++) {
@@ -596,7 +592,7 @@ function buildHeightmapWithRiver(
       const avgW = waterH / waterN;
       const t = Math.min(1, minDist / BLEND_CELLS);
       const w = (1 - t) * (1 - t);
-      blended[j * cols + i] = heights[j * cols + i] * (1 - w) + avgW * w;
+      blended[idx] = heights[idx] * (1 - w) + avgW * w;
     }
   }
   heights.set(blended);
@@ -816,7 +812,7 @@ async function init() {
     const widthM = boundsXY.maxX - boundsXY.minX;
     const heightM = boundsXY.maxY - boundsXY.minY;
     const aspect = widthM / Math.max(heightM, 1e-6);
-    const LONG = 160; // trochu jemnejšie pre lepšie sedenie čiar
+    const LONG = 160;
     let cols, rows;
     if (aspect >= 1) {
       cols = LONG;
