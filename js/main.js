@@ -28,9 +28,10 @@ const COLOR_LOW = new THREE.Color("#2d6a3e");
 const COLOR_HIGH = new THREE.Color("#8b6914");
 const COLOR_WATER = new THREE.Color("#1a6a9a");
 
-const MAX_SLOPE = 0.0005;       // 0.5 m / km
+const MAX_SLOPE = 0.0005;
 const LINE_HALF_WIDTH = 28;
-const BED_BELOW_BANK = 4;       // hĺbka koryta pod odhadom pevniny na ose (m)
+const BED_BELOW_BANK = 4;
+const BLEND_CELLS = 3;
 
 function colorByElevation(elev, minZ, maxZ) {
   const t = maxZ === minZ ? 0.5 : (elev - minZ) / (maxZ - minZ);
@@ -410,7 +411,7 @@ function buildHeightmapWithRiver(
   const heights = new Float32Array(cols * rows);
   const water = new Uint8Array(cols * rows);
 
-  // 1) maska vody pred IDW
+  // 1) maska vody
   for (let j = 0; j < rows; j++) {
     for (let i = 0; i < cols; i++) {
       const x = minX + (i / Math.max(cols - 1, 1)) * (maxX - minX);
@@ -420,7 +421,7 @@ function buildHeightmapWithRiver(
     }
   }
 
-  // 2) IDW len mimo vody; vzorky vo vode ignoruj
+  // 2) IDW len mimo vody
   const landSamples = samples.filter((s) => {
     const [lon, lat] = unproject(s.x, s.y);
     return !waterIndex.isWater(lon, lat, s.x, s.y);
@@ -475,7 +476,6 @@ function buildHeightmapWithRiver(
     }
   }
 
-  // odhad pevniny na vodných bunkách (z najbližšej pevniny) – len na profil
   const landHeights = new Float32Array(heights);
   for (let j = 0; j < rows; j++) {
     for (let i = 0; i < cols; i++) {
@@ -499,7 +499,7 @@ function buildHeightmapWithRiver(
     }
   }
 
-  // 3) profil hladiny z geo rieky
+  // 3) profil hladiny
   const stations = waterIndex.buildStationPolyline();
   const waterProfile = buildWaterProfile(stations, landHeights, cols, rows, boundsXY);
 
@@ -513,8 +513,7 @@ function buildHeightmapWithRiver(
     flatLevel = vals.length ? vals[Math.floor(vals.length / 2)] : 0;
   }
 
-  // 4) voda = geo rieka (vodováha + jemný spád), hĺbka BED_BELOW_BANK
-  // žiadne dvíhanie hladiny, žiadne IDW vo vode
+  // 4) voda = geo rieka
   for (let j = 0; j < rows; j++) {
     for (let i = 0; i < cols; i++) {
       if (!water[j * cols + i]) continue;
@@ -531,6 +530,40 @@ function buildHeightmapWithRiver(
       heights[j * cols + i] = surface - BED_BELOW_BANK;
     }
   }
+
+  // 5) jemný prechod pevnina → voda
+  const blended = new Float32Array(heights);
+  for (let j = 0; j < rows; j++) {
+    for (let i = 0; i < cols; i++) {
+      if (water[j * cols + i]) continue;
+
+      let nearWater = false;
+      let waterH = 0;
+      let waterN = 0;
+      let minDist = BLEND_CELLS + 1;
+
+      for (let dj = -BLEND_CELLS; dj <= BLEND_CELLS; dj++) {
+        for (let di = -BLEND_CELLS; di <= BLEND_CELLS; di++) {
+          const ii = i + di;
+          const jj = j + dj;
+          if (ii < 0 || jj < 0 || ii >= cols || jj >= rows) continue;
+          if (!water[jj * cols + ii]) continue;
+          const d = Math.hypot(di, dj);
+          if (d < minDist) minDist = d;
+          nearWater = true;
+          waterH += heights[jj * cols + ii];
+          waterN++;
+        }
+      }
+      if (!nearWater || waterN === 0) continue;
+
+      const avgW = waterH / waterN;
+      const t = Math.min(1, minDist / BLEND_CELLS);
+      const w = (1 - t) * (1 - t);
+      blended[j * cols + i] = heights[j * cols + i] * (1 - w) + avgW * w;
+    }
+  }
+  heights.set(blended);
 
   let waterCells = 0;
   let hMin = Infinity, hMax = -Infinity;
@@ -726,9 +759,10 @@ async function init() {
     const zMin = coreBounds.minZ;
     const zMax = coreBounds.maxZ;
 
-    scene.add(buildLineLayer(outerFeatures, project, zMin, zMax, colorOuter, 0.22).group);
-    scene.add(buildLineLayer(midFeatures, project, zMin, zMax, colorMid, 0.4).group);
-    scene.add(buildLineLayer(coreFeatures, project, zMin, zMax, colorCoreLine, 0.4).group);
+    // stlmené vrstevnice
+    scene.add(buildLineLayer(outerFeatures, project, zMin, zMax, colorOuter, 0.10).group);
+    scene.add(buildLineLayer(midFeatures, project, zMin, zMax, colorMid, 0.18).group);
+    scene.add(buildLineLayer(coreFeatures, project, zMin, zMax, colorCoreLine, 0.22).group);
 
     info.textContent = "Heightmap + geo rieka...";
     const samples = collectSamples(coreFeatures, project, 3);
