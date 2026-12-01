@@ -27,11 +27,20 @@ scene.add(sun);
 const COLOR_LOW = new THREE.Color("#2d6a3e");
 const COLOR_HIGH = new THREE.Color("#8b6914");
 const COLOR_WATER = new THREE.Color("#1a6a9a");
+const COLOR_BED = new THREE.Color("#5a6a4a"); // štrk / sediment (vidno pri plytkých okrajoch)
+
+/** Fixná polovičná šírka pásu okolo stredovej línie Váhu (metre) */
+const LINE_HALF_WIDTH = 26;
 
 const MAX_SLOPE = 0.0005;
-const LINE_HALF_WIDTH = 28;
 const BED_BELOW_SHORE = 1.5;
 const BLEND_CELLS = 3;
+
+/** Erozia len do tejto vzdialenosti od vody (metre) */
+const EROSION_BAND_M = 1.5;
+/** Max výška sedimentu / štrku nad lokálnym dnom (metre) */
+const BED_GRAVEL_MAX = 2.0;
+const EROSION_ITERS = 8;
 
 function colorByElevation(elev, minZ, maxZ) {
   const t = maxZ === minZ ? 0.5 : (elev - minZ) / (maxZ - minZ);
@@ -372,7 +381,6 @@ function buildWaterProfile(stations, baseHeights, cols, rows, boundsXY) {
   return { heightAtS, profile };
 }
 
-/** Vrstevnica len na pevnine – do geo rieky nevstupuje */
 function burnSegment(heights, fixed, water, cols, rows, minX, maxX, minY, maxY, x0, y0, x1, y1, elev) {
   const dx = x1 - x0;
   const dy = y1 - y0;
@@ -393,8 +401,7 @@ function burnSegment(heights, fixed, water, cols, rows, minX, maxX, minY, maxY, 
     const i = Math.round(u * (cols - 1));
     const j = Math.round(v * (rows - 1));
     const idx = j * cols + i;
-
-    if (water[idx]) continue; // súvislý prietok rieky
+    if (water[idx]) continue;
 
     if (!fixed[idx]) {
       heights[idx] = elev;
@@ -402,6 +409,120 @@ function burnSegment(heights, fixed, water, cols, rows, minX, maxX, minY, maxY, 
     } else {
       heights[idx] = Math.min(heights[idx], elev);
     }
+  }
+}
+
+/** Deterministický „štrk“ 0..1 */
+function gravelNoise(i, j) {
+  const n = Math.sin(i * 127.1 + j * 311.7) * 43758.5453;
+  return n - Math.floor(n);
+}
+
+/**
+ * Erozia len pri rieke (do EROSION_BAND_M od vody):
+ * - zmäkčí strmé brehy
+ * - na dne vody pridá sediment/štrk do +BED_GRAVEL_MAX nad lokálnym minimom
+ */
+function applyRiverErosion(heights, water, fixed, cols, rows, cellSizeM) {
+  // koľko buniek ≈ 1.5 m (min 1 bunka)
+  const bandCells = Math.max(1, Math.ceil(EROSION_BAND_M / Math.max(cellSizeM, 0.5)));
+
+  // vzdialenosť k vode v bunkách (len pevnina v pásme)
+  const distW = new Float32Array(cols * rows);
+  distW.fill(1e9);
+  for (let j = 0; j < rows; j++) {
+    for (let i = 0; i < cols; i++) {
+      if (!water[j * cols + i]) continue;
+      distW[j * cols + i] = 0;
+    }
+  }
+  // pár prechodov flood
+  for (let pass = 0; pass < bandCells + 1; pass++) {
+    for (let j = 0; j < rows; j++) {
+      for (let i = 0; i < cols; i++) {
+        const idx = j * cols + i;
+        let d = distW[idx];
+        if (i > 0) d = Math.min(d, distW[idx - 1] + 1);
+        if (j > 0) d = Math.min(d, distW[idx - cols] + 1);
+        distW[idx] = d;
+      }
+    }
+    for (let j = rows - 1; j >= 0; j--) {
+      for (let i = cols - 1; i >= 0; i--) {
+        const idx = j * cols + i;
+        let d = distW[idx];
+        if (i < cols - 1) d = Math.min(d, distW[idx + 1] + 1);
+        if (j < rows - 1) d = Math.min(d, distW[idx + cols] + 1);
+        distW[idx] = d;
+      }
+    }
+  }
+
+  // --- A) erózia brehov (pevnina v pásme 1.5 m) ---
+  for (let iter = 0; iter < EROSION_ITERS; iter++) {
+    const next = new Float32Array(heights);
+    for (let j = 1; j < rows - 1; j++) {
+      for (let i = 1; i < cols - 1; i++) {
+        const idx = j * cols + i;
+        if (water[idx]) continue;
+        if (fixed[idx]) continue; // vrstevnice nemeníme
+        if (distW[idx] > bandCells) continue;
+
+        // ak je vyššie než sused bližšie k vode → zosuv
+        let lowest = heights[idx];
+        for (let dj = -1; dj <= 1; dj++) {
+          for (let di = -1; di <= 1; di++) {
+            if (di === 0 && dj === 0) continue;
+            const ii = i + di;
+            const jj = j + dj;
+            const nidx = jj * cols + ii;
+            if (distW[nidx] < distW[idx] && heights[nidx] < lowest) {
+              lowest = heights[nidx];
+            }
+          }
+        }
+        if (lowest < heights[idx]) {
+          // jemné zníženie smerom k nižšiemu susedovi
+          next[idx] = heights[idx] * 0.65 + lowest * 0.35;
+        }
+      }
+    }
+    heights.set(next);
+  }
+
+  // --- B) dno: sediment / štrk do +2 m od lokálneho minima v okolí ---
+  const bed = new Float32Array(heights);
+  const R = 3;
+  for (let j = 0; j < rows; j++) {
+    for (let i = 0; i < cols; i++) {
+      const idx = j * cols + i;
+      if (!water[idx]) continue;
+
+      let localMin = heights[idx];
+      for (let dj = -R; dj <= R; dj++) {
+        for (let di = -R; di <= R; di++) {
+          const ii = i + di;
+          const jj = j + dj;
+          if (ii < 0 || jj < 0 || ii >= cols || jj >= rows) continue;
+          if (!water[jj * cols + ii]) continue;
+          const h = heights[jj * cols + ii];
+          if (h < localMin) localMin = h;
+        }
+      }
+
+      // štrk: 0 .. BED_GRAVEL_MAX nad lokálnym dnom
+      const g = gravelNoise(i, j);
+      const gravelH = localMin + g * BED_GRAVEL_MAX;
+      // nechoď nad pôvodnú „hladinu dna“ príliš – drž sa medzi min a min+2
+      bed[idx] = Math.min(heights[idx] + 0.15, gravelH);
+      // nikdy vyššie než localMin + 2 m
+      if (bed[idx] > localMin + BED_GRAVEL_MAX) bed[idx] = localMin + BED_GRAVEL_MAX;
+      // nikdy pod localMin
+      if (bed[idx] < localMin) bed[idx] = localMin;
+    }
+  }
+  for (let n = 0; n < heights.length; n++) {
+    if (water[n]) heights[n] = bed[n];
   }
 }
 
@@ -421,7 +542,12 @@ function buildHeightmapWithRiver(
   const fixed = new Uint8Array(cols * rows);
   const water = new Uint8Array(cols * rows);
 
-  // 1) geo rieka = súvislá maska (nikdy ju kontúra nerozbije)
+  const cellSizeM = Math.max(
+    (maxX - minX) / Math.max(cols - 1, 1),
+    (maxY - minY) / Math.max(rows - 1, 1)
+  );
+
+  // 1) geo rieka
   for (let j = 0; j < rows; j++) {
     for (let i = 0; i < cols; i++) {
       const x = minX + (i / Math.max(cols - 1, 1)) * (maxX - minX);
@@ -431,7 +557,7 @@ function buildHeightmapWithRiver(
     }
   }
 
-  // 2) vrstevnice LEN na pevnine
+  // 2) vrstevnice len na pevnine
   for (const f of coreFeatures) {
     const elev = Number(f.properties?.elevation);
     if (Number.isNaN(elev)) continue;
@@ -453,7 +579,6 @@ function buildHeightmapWithRiver(
     }
   }
 
-  // 3) pevnina medzi vrstevnicami
   const fixedSamples = [];
   for (let j = 0; j < rows; j++) {
     for (let i = 0; i < cols; i++) {
@@ -517,12 +642,11 @@ function buildHeightmapWithRiver(
     }
   }
 
-  // 4) breh: pevnina tesne pri vode → výška z najnižšej okolitej fixed vrstevnice
+  // breh pri vode → nižšia fixed kóta
   for (let j = 0; j < rows; j++) {
     for (let i = 0; i < cols; i++) {
       const idx = j * cols + i;
       if (water[idx] || fixed[idx]) continue;
-
       let touchesWater = false;
       for (let dj = -1; dj <= 1 && !touchesWater; dj++) {
         for (let di = -1; di <= 1; di++) {
@@ -535,7 +659,6 @@ function buildHeightmapWithRiver(
         }
       }
       if (!touchesWater) continue;
-
       let minFixed = Infinity;
       for (let dj = -8; dj <= 8; dj++) {
         for (let di = -8; di <= 8; di++) {
@@ -546,14 +669,11 @@ function buildHeightmapWithRiver(
           if (heights[fi] < minFixed) minFixed = heights[fi];
         }
       }
-      if (minFixed < Infinity) {
-        // pritiahni terén k brehovej vrstevnici (dotyk)
-        heights[idx] = Math.min(heights[idx], minFixed);
-      }
+      if (minFixed < Infinity) heights[idx] = Math.min(heights[idx], minFixed);
     }
   }
 
-  // 5) výška vody z brehových kôt + jemný spád
+  // základná výška vody
   const shoreBase = new Float32Array(cols * rows);
   for (let j = 0; j < rows; j++) {
     for (let i = 0; i < cols; i++) {
@@ -567,9 +687,8 @@ function buildHeightmapWithRiver(
         for (let di = -10; di <= 10; di++) {
           const ii = i + di, jj = j + dj;
           if (ii < 0 || jj < 0 || ii >= cols || jj >= rows) continue;
-          const fi = jj * cols + ii;
-          if (water[fi]) continue;
-          if (heights[fi] < minH) minH = heights[fi];
+          if (water[jj * cols + ii]) continue;
+          if (heights[jj * cols + ii] < minH) minH = heights[jj * cols + ii];
         }
       }
       shoreBase[idx] = minH < Infinity ? minH : 0;
@@ -585,7 +704,6 @@ function buildHeightmapWithRiver(
       if (!water[idx]) continue;
       const x = minX + (i / Math.max(cols - 1, 1)) * (maxX - minX);
       const y = minY + (j / Math.max(rows - 1, 1)) * (maxY - minY);
-
       let surface = shoreBase[idx];
       if (waterProfile) {
         const n = waterIndex.nearestOnMain(x, y);
@@ -595,7 +713,10 @@ function buildHeightmapWithRiver(
     }
   }
 
-  // 6) jemný prechod (nie fixed)
+  // erózia + štrk len pri rieke
+  applyRiverErosion(heights, water, fixed, cols, rows, cellSizeM);
+
+  // jemný prechod
   const blended = new Float32Array(heights);
   for (let j = 0; j < rows; j++) {
     for (let i = 0; i < cols; i++) {
@@ -646,7 +767,8 @@ function buildHeightmapWithRiver(
     hMin,
     hMax,
     waterCells,
-    fixedCount
+    fixedCount,
+    cellSizeM
   };
 }
 
@@ -718,9 +840,12 @@ function buildTerrainMesh(heightmap, zMin, zMax) {
       pos.setY(i, h - zMin);
 
       if (water && water[iy * cols + ix]) {
-        colors[i * 3] = COLOR_WATER.r;
-        colors[i * 3 + 1] = COLOR_WATER.g;
-        colors[i * 3 + 2] = COLOR_WATER.b;
+        // mierne tmavší „štrk“ podľa šumu (vizuál dna)
+        const g = gravelNoise(ix, iy);
+        const c = COLOR_WATER.clone().lerp(COLOR_BED, g * 0.25);
+        colors[i * 3] = c.r;
+        colors[i * 3 + 1] = c.g;
+        colors[i * 3 + 2] = c.b;
       } else {
         const c = colorByElevation(h, zMin, zMax);
         colors[i * 3] = c.r;
@@ -825,7 +950,7 @@ async function init() {
     scene.add(buildLineLayer(midFeatures, project, zMin, zMax, colorMid, 0.18).group);
     scene.add(buildLineLayer(coreFeatures, project, zMin, zMax, colorCoreLine, 0.4).group);
 
-    info.textContent = "Heightmapa: suvisla rieka + breh...";
+    info.textContent = "Heightmapa + erozia koryta...";
 
     const [x0, y0] = project(coreBounds.minLon, coreBounds.minLat);
     const [x1, y1] = project(coreBounds.maxLon, coreBounds.maxLat);
@@ -875,7 +1000,7 @@ async function init() {
 
     statusBase =
       "Mesh " + cols + "x" + rows +
-      " | fixed " + heightmap.fixedCount +
+      " | cell \~" + heightmap.cellSizeM.toFixed(1) + " m" +
       " | voda " + heightmap.waterCells +
       " | klikni CORE";
     info.textContent = statusBase;
