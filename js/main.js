@@ -30,8 +30,8 @@ const COLOR_WATER = new THREE.Color("#1a6a9a");
 
 const MAX_SLOPE = 0.0005;
 const LINE_HALF_WIDTH = 28;
-const BED_BELOW_SHORE = 1.5; // hĺbka pod kótou brehovej vrstevnice
-const BLEND_CELLS = 2;
+const BED_BELOW_SHORE = 1.5;
+const BLEND_CELLS = 3;
 
 function colorByElevation(elev, minZ, maxZ) {
   const t = maxZ === minZ ? 0.5 : (elev - minZ) / (maxZ - minZ);
@@ -372,8 +372,8 @@ function buildWaterProfile(stations, baseHeights, cols, rows, boundsXY) {
   return { heightAtS, profile };
 }
 
-/** Vypáliť vrstevnicu – všade, aj ponad budúcu rieku (breh) */
-function burnSegment(heights, fixed, cols, rows, minX, maxX, minY, maxY, x0, y0, x1, y1, elev) {
+/** Vrstevnica len na pevnine – do geo rieky nevstupuje */
+function burnSegment(heights, fixed, water, cols, rows, minX, maxX, minY, maxY, x0, y0, x1, y1, elev) {
   const dx = x1 - x0;
   const dy = y1 - y0;
   const dist = Math.hypot(dx, dy);
@@ -394,11 +394,12 @@ function burnSegment(heights, fixed, cols, rows, minX, maxX, minY, maxY, x0, y0,
     const j = Math.round(v * (rows - 1));
     const idx = j * cols + i;
 
+    if (water[idx]) continue; // súvislý prietok rieky
+
     if (!fixed[idx]) {
       heights[idx] = elev;
       fixed[idx] = 1;
     } else {
-      // pri konflikte nechaj nižšiu kótu (breh = nižšia vrstevnica)
       heights[idx] = Math.min(heights[idx], elev);
     }
   }
@@ -420,7 +421,17 @@ function buildHeightmapWithRiver(
   const fixed = new Uint8Array(cols * rows);
   const water = new Uint8Array(cols * rows);
 
-  // 1) najprv VŠETKY vrstevnice (vrátane miest, kde neskôr bude voda)
+  // 1) geo rieka = súvislá maska (nikdy ju kontúra nerozbije)
+  for (let j = 0; j < rows; j++) {
+    for (let i = 0; i < cols; i++) {
+      const x = minX + (i / Math.max(cols - 1, 1)) * (maxX - minX);
+      const y = minY + (j / Math.max(rows - 1, 1)) * (maxY - minY);
+      const [lon, lat] = unproject(x, y);
+      if (waterIndex.isWater(lon, lat, x, y)) water[j * cols + i] = 1;
+    }
+  }
+
+  // 2) vrstevnice LEN na pevnine
   for (const f of coreFeatures) {
     const elev = Number(f.properties?.elevation);
     if (Number.isNaN(elev)) continue;
@@ -437,29 +448,17 @@ function buildHeightmapWithRiver(
       for (let i = 0; i < ring.length - 1; i++) {
         const [x0, y0] = project(ring[i][0], ring[i][1]);
         const [x1, y1] = project(ring[i + 1][0], ring[i + 1][1]);
-        burnSegment(heights, fixed, cols, rows, minX, maxX, minY, maxY, x0, y0, x1, y1, elev);
+        burnSegment(heights, fixed, water, cols, rows, minX, maxX, minY, maxY, x0, y0, x1, y1, elev);
       }
     }
   }
 
-  // 2) geo rieka, ALE bunka s vrstevnicou = BREH (nie voda)
-  for (let j = 0; j < rows; j++) {
-    for (let i = 0; i < cols; i++) {
-      const idx = j * cols + i;
-      if (fixed[idx]) continue; // vrstevnica = hranica pevnina/voda
-      const x = minX + (i / Math.max(cols - 1, 1)) * (maxX - minX);
-      const y = minY + (j / Math.max(rows - 1, 1)) * (maxY - minY);
-      const [lon, lat] = unproject(x, y);
-      if (waterIndex.isWater(lon, lat, x, y)) water[idx] = 1;
-    }
-  }
-
-  // 3) pevnina medzi vrstevnicami (IDW z fixed)
+  // 3) pevnina medzi vrstevnicami
   const fixedSamples = [];
   for (let j = 0; j < rows; j++) {
     for (let i = 0; i < cols; i++) {
       const idx = j * cols + i;
-      if (!fixed[idx]) continue;
+      if (!fixed[idx] || water[idx]) continue;
       const x = minX + (i / Math.max(cols - 1, 1)) * (maxX - minX);
       const y = minY + (j / Math.max(rows - 1, 1)) * (maxY - minY);
       fixedSamples.push({ x, y, z: heights[idx] });
@@ -518,351 +517,46 @@ function buildHeightmapWithRiver(
     }
   }
 
-  // 4) výška vody: z najnižšej fixed kóty na brehu (vrstevnica) + spád
-  const shoreBase = new Float32Array(cols * rows);
-  for (let j = 0; j < rows; j++) {
-    for (let i = 0; i < cols; i++) {
-      const idx = j * cols + i;
-      if (!water[idx]) {
-        shoreBase[idx] = heights[idx];
-        continue;
-      }
-      // najbližšia fixed (brehová) kóta
-      let minH = Infinity;
-      for (let dj = -12; dj <= 12; dj++) {
-        for (let di = -12; di <= 12; di++) {
-          const ii = i + di, jj = j + dj;
-          if (ii < 0 || jj < 0 || ii >= cols || jj >= rows) continue;
-          const fi = jj * cols + ii;
-          if (!fixed[fi]) continue;
-          if (heights[fi] < minH) minH = heights[fi];
-        }
-      }
-      shoreBase[idx] = minH < Infinity ? minH : heights[idx];
-    }
-  }
-
-  const stations = waterIndex.buildStationPolyline();
-  const waterProfile = buildWaterProfile(stations, shoreBase, cols, rows, boundsXY);
-
-  for (let j = 0; j < rows; j++) {
-    for (let i = 0; i < cols; i++) {
-      const idx = j * cols + i;
-      if (!water[idx]) continue;
-      const x = minX + (i / Math.max(cols - 1, 1)) * (maxX - minX);
-      const y = minY + (j / Math.max(rows - 1, 1)) * (maxY - minY);
-
-      let surface = shoreBase[idx];
-      if (waterProfile) {
-        const n = waterIndex.nearestOnMain(x, y);
-        surface = waterProfile.heightAtS(n ? n.s : 0);
-      }
-      heights[idx] = surface - BED_BELOW_SHORE;
-    }
-  }
-
-  // 5) jemný prechod pevnina → voda (fixed = breh ostáva)
-  const blended = new Float32Array(heights);
+  // 4) breh: pevnina tesne pri vode → výška z najnižšej okolitej fixed vrstevnice
   for (let j = 0; j < rows; j++) {
     for (let i = 0; i < cols; i++) {
       const idx = j * cols + i;
       if (water[idx] || fixed[idx]) continue;
 
-      let nearWater = false, waterH = 0, waterN = 0, minDist = BLEND_CELLS + 1;
-      for (let dj = -BLEND_CELLS; dj <= BLEND_CELLS; dj++) {
-        for (let di = -BLEND_CELLS; di <= BLEND_CELLS; di++) {
+      let touchesWater = false;
+      for (let dj = -1; dj <= 1 && !touchesWater; dj++) {
+        for (let di = -1; di <= 1; di++) {
           const ii = i + di, jj = j + dj;
           if (ii < 0 || jj < 0 || ii >= cols || jj >= rows) continue;
-          if (!water[jj * cols + ii]) continue;
-          const d = Math.hypot(di, dj);
-          if (d < minDist) minDist = d;
-          nearWater = true;
-          waterH += heights[jj * cols + ii];
-          waterN++;
+          if (water[jj * cols + ii]) {
+            touchesWater = true;
+            break;
+          }
         }
       }
-      if (!nearWater || waterN === 0) continue;
-      const avgW = waterH / waterN;
-      const t = Math.min(1, minDist / BLEND_CELLS);
-      const w = (1 - t) * (1 - t);
-      blended[idx] = heights[idx] * (1 - w) + avgW * w;
+      if (!touchesWater) continue;
+
+      let minFixed = Infinity;
+      for (let dj = -8; dj <= 8; dj++) {
+        for (let di = -8; di <= 8; di++) {
+          const ii = i + di, jj = j + dj;
+          if (ii < 0 || jj < 0 || ii >= cols || jj >= rows) continue;
+          const fi = jj * cols + ii;
+          if (!fixed[fi] || water[fi]) continue;
+          if (heights[fi] < minFixed) minFixed = heights[fi];
+        }
+      }
+      if (minFixed < Infinity) {
+        // pritiahni terén k brehovej vrstevnici (dotyk)
+        heights[idx] = Math.min(heights[idx], minFixed);
+      }
     }
   }
-  heights.set(blended);
 
-  let waterCells = 0, fixedCount = 0;
-  let hMin = Infinity, hMax = -Infinity;
-  for (let n = 0; n < heights.length; n++) {
-    if (water[n]) waterCells++;
-    if (fixed[n]) fixedCount++;
-    if (heights[n] < hMin) hMin = heights[n];
-    if (heights[n] > hMax) hMax = heights[n];
-  }
-
-  return {
-    heights,
-    water,
-    fixed,
-    cols,
-    rows,
-    minX,
-    maxX,
-    minY,
-    maxY,
-    hMin,
-    hMax,
-    waterCells,
-    fixedCount
-  };
-}
-
-function showHeightmapPreview(heightmap) {
-  let preview = document.getElementById("hmPreview");
-  if (!preview) {
-    preview = document.createElement("canvas");
-    preview.id = "hmPreview";
-    preview.style.cssText =
-      "position:fixed;left:12px;bottom:12px;" +
-      "border:1px solid #444;image-rendering:pixelated;z-index:20;background:#111;";
-    document.body.appendChild(preview);
-  }
-
-  const { heights, water, cols, rows, hMin, hMax } = heightmap;
-  const maxPx = 160;
-  const aspect = cols / Math.max(rows, 1);
-  let w, h;
-  if (aspect >= 1) {
-    w = maxPx;
-    h = Math.max(40, Math.round(maxPx / aspect));
-  } else {
-    h = maxPx;
-    w = Math.max(40, Math.round(maxPx * aspect));
-  }
-  preview.width = cols;
-  preview.height = rows;
-  preview.style.width = w + "px";
-  preview.style.height = h + "px";
-
-  const ctx = preview.getContext("2d");
-  const img = ctx.createImageData(cols, rows);
+  // 5) výška vody z brehových kôt + jemný spád
+  const shoreBase = new Float32Array(cols * rows);
   for (let j = 0; j < rows; j++) {
     for (let i = 0; i < cols; i++) {
-      const idx = ((rows - 1 - j) * cols + i) * 4;
-      if (water && water[j * cols + i]) {
-        img.data[idx] = 30;
-        img.data[idx + 1] = 100;
-        img.data[idx + 2] = 160;
-        img.data[idx + 3] = 255;
-        continue;
-      }
-      const val = heights[j * cols + i];
-      const t = hMax === hMin ? 0.5 : (val - hMin) / (hMax - hMin);
-      img.data[idx] = Math.floor(45 + t * 140);
-      img.data[idx + 1] = Math.floor(110 - t * 40);
-      img.data[idx + 2] = Math.floor(50 - t * 20);
-      img.data[idx + 3] = 255;
-    }
-  }
-  ctx.putImageData(img, 0, 0);
-}
-
-function buildTerrainMesh(heightmap, zMin, zMax) {
-  const { heights, water, cols, rows, minX, maxX, minY, maxY } = heightmap;
-  const width = maxX - minX;
-  const depth = maxY - minY;
-
-  const geom = new THREE.PlaneGeometry(width, depth, cols - 1, rows - 1);
-  geom.rotateX(-Math.PI / 2);
-
-  const pos = geom.attributes.position;
-  const colors = new Float32Array(pos.count * 3);
-
-  for (let iy = 0; iy < rows; iy++) {
-    for (let ix = 0; ix < cols; ix++) {
-      const i = iy * cols + ix;
-      const h = heights[iy * cols + ix];
-      pos.setY(i, h - zMin);
-
-      if (water && water[iy * cols + ix]) {
-        colors[i * 3] = COLOR_WATER.r;
-        colors[i * 3 + 1] = COLOR_WATER.g;
-        colors[i * 3 + 2] = COLOR_WATER.b;
-      } else {
-        const c = colorByElevation(h, zMin, zMax);
-        colors[i * 3] = c.r;
-        colors[i * 3 + 1] = c.g;
-        colors[i * 3 + 2] = c.b;
-      }
-    }
-  }
-
-  geom.setAttribute("color", new THREE.BufferAttribute(colors, 3));
-  geom.computeVertexNormals();
-
-  const mat = new THREE.MeshLambertMaterial({
-    vertexColors: true,
-    side: THREE.DoubleSide
-  });
-  const mesh = new THREE.Mesh(geom, mat);
-  mesh.position.set((minX + maxX) / 2, 0, (minY + maxY) / 2);
-  mesh.name = "coreTerrain";
-  return mesh;
-}
-
-async function loadGeoJSON(url) {
-  const res = await fetch(url + "?" + Date.now());
-  if (!res.ok) throw new Error("Nepodarilo sa nacitat " + url);
-  return res.json();
-}
-
-let terrainMesh = null;
-let zMinGlobal = 0;
-let unprojectFn = null;
-let statusBase = "";
-
-const raycaster = new THREE.Raycaster();
-const pointer = new THREE.Vector2();
-
-function onPointerDown(event) {
-  if (!terrainMesh) return;
-  const rect = canvas.getBoundingClientRect();
-  pointer.x = ((event.clientX - rect.left) / rect.width) * 2 - 1;
-  pointer.y = -((event.clientY - rect.top) / rect.height) * 2 + 1;
-  raycaster.setFromCamera(pointer, camera);
-  const hits = raycaster.intersectObject(terrainMesh, false);
-  if (!hits.length) {
-    info.textContent = statusBase + " | klik mimo CORE";
-    return;
-  }
-  const p = hits[0].point;
-  const elev = p.y + zMinGlobal;
-  let lonLat = "";
-  if (unprojectFn) {
-    const [lon, lat] = unprojectFn(p.x, p.z);
-    lonLat = ` | lon ${lon.toFixed(5)}, lat ${lat.toFixed(5)}`;
-  }
-  let waterTxt = "";
-  if (window.__heightmap) {
-    const hm = window.__heightmap;
-    const u = (p.x - hm.minX) / Math.max(hm.maxX - hm.minX, 1e-6);
-    const v = (p.z - hm.minY) / Math.max(hm.maxY - hm.minY, 1e-6);
-    const ix = Math.round(u * (hm.cols - 1));
-    const iy = Math.round(v * (hm.rows - 1));
-    if (ix >= 0 && iy >= 0 && ix < hm.cols && iy < hm.rows && hm.water[iy * hm.cols + ix]) {
-      waterTxt = " | VODA";
-    }
-  }
-  info.textContent =
-    `X ${p.x.toFixed(1)} m | Y ${elev.toFixed(1)} m n.m. | Z ${p.z.toFixed(1)} m` +
-    lonLat + waterTxt;
-}
-
-canvas.addEventListener("pointerdown", onPointerDown);
-window.__heightmap = null;
-
-async function init() {
-  try {
-    info.textContent = "Nacitam data...";
-
-    const [outerJson, midJson, coreJson, riverJson] = await Promise.all([
-      loadGeoJSON("data/contours_outer.geojson"),
-      loadGeoJSON("data/contours_bg.geojson"),
-      loadGeoJSON("data/contours.geojson"),
-      loadGeoJSON("data/river.geojson")
-    ]);
-
-    const outerFeatures = outerJson.features || [];
-    const midFeatures = midJson.features || [];
-    const coreFeatures = coreJson.features || [];
-    const riverFeatures = riverJson.features || [];
-
-    const outerBounds = collectBounds(outerFeatures);
-    const coreBounds = collectBounds(coreFeatures);
-
-    const proj = makeProjector(outerBounds);
-    const project = proj.project;
-    unprojectFn = proj.unproject;
-
-    zMinGlobal = coreBounds.minZ;
-    const zMin = coreBounds.minZ;
-    const zMax = coreBounds.maxZ;
-
-    scene.add(buildLineLayer(outerFeatures, project, zMin, zMax, colorOuter, 0.10).group);
-    scene.add(buildLineLayer(midFeatures, project, zMin, zMax, colorMid, 0.18).group);
-    scene.add(buildLineLayer(coreFeatures, project, zMin, zMax, colorCoreLine, 0.4).group);
-
-    info.textContent = "Heightmapa: vrstevnica = breh...";
-
-    const [x0, y0] = project(coreBounds.minLon, coreBounds.minLat);
-    const [x1, y1] = project(coreBounds.maxLon, coreBounds.maxLat);
-    const boundsXY = {
-      minX: Math.min(x0, x1),
-      maxX: Math.max(x0, x1),
-      minY: Math.min(y0, y1),
-      maxY: Math.max(y0, y1)
-    };
-
-    const widthM = boundsXY.maxX - boundsXY.minX;
-    const heightM = boundsXY.maxY - boundsXY.minY;
-    const aspect = widthM / Math.max(heightM, 1e-6);
-    const LONG = 160;
-    let cols, rows;
-    if (aspect >= 1) {
-      cols = LONG;
-      rows = Math.max(8, Math.round(LONG / aspect));
-    } else {
-      rows = LONG;
-      cols = Math.max(8, Math.round(LONG * aspect));
-    }
-
-    const waterIndex = buildWaterIndex(riverFeatures, project, coreBounds);
-    await new Promise((r) => setTimeout(r, 30));
-
-    const heightmap = buildHeightmapWithRiver(
-      coreFeatures, project, boundsXY, cols, rows, waterIndex, unprojectFn, 8, 2
-    );
-    window.__heightmap = heightmap;
-    showHeightmapPreview(heightmap);
-
-    terrainMesh = buildTerrainMesh(heightmap, zMin, zMax);
-    scene.add(terrainMesh);
-
-    const box = new THREE.Box3().setFromObject(terrainMesh);
-    const center = box.getCenter(new THREE.Vector3());
-    const size = box.getSize(new THREE.Vector3());
-    const maxDim = Math.max(size.x, size.y, size.z, 1);
-
-    controls.target.copy(center);
-    camera.position.set(center.x + maxDim * 0.9, center.y + maxDim * 0.55, center.z + maxDim * 0.9);
-    camera.near = maxDim / 3000;
-    camera.far = maxDim * 150;
-    camera.updateProjectionMatrix();
-    controls.update();
-
-    statusBase =
-      "Mesh " + cols + "x" + rows +
-      " | fixed " + heightmap.fixedCount +
-      " | voda " + heightmap.waterCells +
-      " | klikni CORE";
-    info.textContent = statusBase;
-  } catch (err) {
-    console.error(err);
-    info.textContent = "CHYBA: " + err.message;
-    info.style.color = "#f87171";
-  }
-}
-
-function animate() {
-  requestAnimationFrame(animate);
-  controls.update();
-  renderer.render(scene, camera);
-}
-
-window.addEventListener("resize", () => {
-  camera.aspect = window.innerWidth / window.innerHeight;
-  camera.updateProjectionMatrix();
-  renderer.setSize(window.innerWidth, window.innerHeight);
-});
-
-init();
-animate();
+      const idx = j * cols + i;
+      if (!water[idx]) {
+        shoreBase[idx]
